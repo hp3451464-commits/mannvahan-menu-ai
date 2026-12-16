@@ -26,6 +26,7 @@ def init_db():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     (IMAGES_DIR / "requests").mkdir(parents=True, exist_ok=True)
     (IMAGES_DIR / "versions").mkdir(parents=True, exist_ok=True)
+    (IMAGES_DIR / "staff_saves").mkdir(parents=True, exist_ok=True)
 
     with closing(_connect()) as connection:
         connection.executescript(
@@ -66,7 +67,24 @@ def init_db():
                 reviewed_by INTEGER REFERENCES users(id),
                 reason TEXT,
                 created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                quota_request INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS staff_edit_quota (
+                staff_id INTEGER PRIMARY KEY REFERENCES users(id),
+                free_saves_used INTEGER NOT NULL DEFAULT 0
+                    CHECK (free_saves_used BETWEEN 0 AND 3),
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS staff_edits (
+                id INTEGER PRIMARY KEY,
+                staff_id INTEGER NOT NULL REFERENCES users(id),
+                base_version_id INTEGER,
+                image_path TEXT NOT NULL,
+                commands TEXT NOT NULL,
+                created_at TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS flagged_submissions (
@@ -91,6 +109,13 @@ def init_db():
             VALUES (1, NULL);
             """
         )
+        request_columns = {
+            row["name"] for row in connection.execute("PRAGMA table_info(requests)")
+        }
+        if "quota_request" not in request_columns:
+            connection.execute(
+                "ALTER TABLE requests ADD COLUMN quota_request INTEGER NOT NULL DEFAULT 0"
+            )
         connection.commit()
 
 
@@ -341,7 +366,7 @@ def image_file(relative_path):
 
 
 def _save_image(category, image_bytes):
-    if category not in {"requests", "versions"}:
+    if category not in {"requests", "versions", "staff_saves"}:
         raise ValueError("Unknown image category.")
     directory = IMAGES_DIR / category
     directory.mkdir(parents=True, exist_ok=True)
@@ -399,7 +424,7 @@ def get_pending_requests():
         rows = connection.execute(
             """
             SELECT r.id, r.base_version_id, r.old_image_path, r.new_image_path,
-                   r.commands, r.interpreted_rules, r.created_at,
+                   r.commands, r.interpreted_rules, r.created_at, r.quota_request,
                    u.username AS requester
             FROM requests r
             JOIN users u ON u.id = r.requester_id
@@ -463,6 +488,137 @@ def get_user_flagged_submissions(user_id):
     return [dict(row) for row in rows]
 
 
+def get_staff_edit_status(staff_id):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with closing(_connect()) as connection:
+        staff = connection.execute(
+            "SELECT role FROM users WHERE id = ?",
+            (staff_id,),
+        ).fetchone()
+        if staff is None or staff["role"] != "staff":
+            raise PermissionError("Only staff accounts have private edit quotas.")
+
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO staff_edit_quota(staff_id, free_saves_used, updated_at)
+            VALUES (?, 0, ?)
+            """,
+            (staff_id, now),
+        )
+        row = connection.execute(
+            "SELECT free_saves_used FROM staff_edit_quota WHERE staff_id = ?",
+            (staff_id,),
+        ).fetchone()
+        pending = connection.execute(
+            """
+            SELECT id FROM requests
+            WHERE requester_id = ? AND quota_request = 1 AND status = 'pending'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (staff_id,),
+        ).fetchone()
+        connection.commit()
+
+    used = row["free_saves_used"]
+    return {
+        "free_saves_used": used,
+        "free_saves_remaining": 3 - used,
+        "pending_request_id": pending["id"] if pending else None,
+    }
+
+
+def save_staff_edit(staff_id, base_version_id, image_bytes, commands):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    connection = _connect()
+    image_path = None
+    committed = False
+    try:
+        connection.execute("BEGIN IMMEDIATE")
+        staff = connection.execute(
+            "SELECT role FROM users WHERE id = ?",
+            (staff_id,),
+        ).fetchone()
+        if staff is None or staff["role"] != "staff":
+            raise PermissionError("Only staff accounts can save private edits.")
+
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO staff_edit_quota(staff_id, free_saves_used, updated_at)
+            VALUES (?, 0, ?)
+            """,
+            (staff_id, now),
+        )
+        quota = connection.execute(
+            "SELECT free_saves_used FROM staff_edit_quota WHERE staff_id = ?",
+            (staff_id,),
+        ).fetchone()
+        if quota["free_saves_used"] >= 3:
+            raise ValueError(
+                "Your three private saves are used. Submit this edit for manager approval."
+            )
+
+        pending = connection.execute(
+            """
+            SELECT id FROM requests
+            WHERE requester_id = ? AND quota_request = 1 AND status = 'pending'
+            LIMIT 1
+            """,
+            (staff_id,),
+        ).fetchone()
+        if pending:
+            raise ValueError(
+                "A manager request is already pending. Wait for the manager's decision."
+            )
+
+        image_path = _save_image("staff_saves", image_bytes)
+        cursor = connection.execute(
+            """
+            INSERT INTO staff_edits(
+                staff_id, base_version_id, image_path, commands, created_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (staff_id, base_version_id, image_path, commands, now),
+        )
+        used = quota["free_saves_used"] + 1
+        connection.execute(
+            """
+            UPDATE staff_edit_quota
+            SET free_saves_used = ?, updated_at = ?
+            WHERE staff_id = ?
+            """,
+            (used, now, staff_id),
+        )
+        connection.commit()
+        committed = True
+        return {
+            "id": cursor.lastrowid,
+            "image_path": image_path,
+            "created_at": now,
+            "free_saves_used": used,
+        }
+    finally:
+        connection.close()
+        if not committed and image_path:
+            path = _safe_image_path(image_path)
+            if path and path.is_file():
+                path.unlink()
+
+
+def get_user_staff_edits(staff_id):
+    with closing(_connect()) as connection:
+        rows = connection.execute(
+            """
+            SELECT id, base_version_id, image_path, commands, created_at
+            FROM staff_edits
+            WHERE staff_id = ?
+            ORDER BY id DESC
+            """,
+            (staff_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
 def close_flagged_submission(flag_id, manager_id, manager_note=""):
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with closing(_connect()) as connection:
@@ -492,6 +648,7 @@ def create_request(
     new_image_bytes,
     commands,
     interpreted_rules,
+    quota_request=False,
 ):
     old_path = _save_image("requests", old_image_bytes) if old_image_bytes else None
     new_path = _save_image("requests", new_image_bytes)
@@ -499,13 +656,43 @@ def create_request(
 
     with closing(_connect()) as connection:
         try:
+            if quota_request:
+                connection.execute("BEGIN IMMEDIATE")
+                staff = connection.execute(
+                    "SELECT role FROM users WHERE id = ?",
+                    (requester_id,),
+                ).fetchone()
+                quota = connection.execute(
+                    "SELECT free_saves_used FROM staff_edit_quota WHERE staff_id = ?",
+                    (requester_id,),
+                ).fetchone()
+                if staff is None or staff["role"] != "staff":
+                    raise PermissionError("Only staff can submit a quota request.")
+                if quota is None or quota["free_saves_used"] < 3:
+                    raise ValueError(
+                        "A manager request is available after three private saves."
+                    )
+                pending = connection.execute(
+                    """
+                    SELECT id FROM requests
+                    WHERE requester_id = ? AND quota_request = 1 AND status = 'pending'
+                    LIMIT 1
+                    """,
+                    (requester_id,),
+                ).fetchone()
+                if pending:
+                    raise ValueError(
+                        "A manager request is already pending for this staff account."
+                    )
+
             cursor = connection.execute(
                 """
                 INSERT INTO requests(
                     requester_id, base_version_id, old_image_path, new_image_path,
-                    commands, interpreted_rules, status, created_at, updated_at
+                    commands, interpreted_rules, status, created_at, updated_at,
+                    quota_request
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)
                 """,
                 (
                     requester_id,
@@ -516,10 +703,11 @@ def create_request(
                     interpreted_rules,
                     now,
                     now,
+                    int(quota_request),
                 ),
             )
             connection.commit()
-        except sqlite3.Error:
+        except (sqlite3.Error, PermissionError, ValueError):
             connection.rollback()
             for path in (old_path, new_path):
                 image_path = _safe_image_path(path)
@@ -612,6 +800,24 @@ def review_request(request_id, manager_id, decision, reason=""):
             """,
             (manager_id, reason.strip() or None, now, request_id),
         )
+        if request["quota_request"]:
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO staff_edit_quota(
+                    staff_id, free_saves_used, updated_at
+                )
+                VALUES (?, 0, ?)
+                """,
+                (request["requester_id"], now),
+            )
+            connection.execute(
+                """
+                UPDATE staff_edit_quota
+                SET free_saves_used = 0, updated_at = ?
+                WHERE staff_id = ?
+                """,
+                (now, request["requester_id"]),
+            )
         connection.commit()
         return "approved"
     except (OSError, sqlite3.Error, ValueError):

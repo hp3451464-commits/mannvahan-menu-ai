@@ -729,14 +729,17 @@ if __name__ == "__main__":
         get_current_menu,
         get_flagged_submissions,
         get_pending_requests,
+        get_staff_edit_status,
         get_users,
         get_user_flagged_submissions,
         get_user_requests,
+        get_user_staff_edits,
         get_version_history,
         image_file,
         init_db,
         review_request,
         reset_user_password,
+        save_staff_edit,
         user_count,
     )
 
@@ -853,8 +856,9 @@ if __name__ == "__main__":
         st.header("My Requests")
         requests = get_user_requests(user["id"])
         flagged_submissions = get_user_flagged_submissions(user["id"])
-        if not requests and not flagged_submissions:
-            st.info("You have not submitted any requests.")
+        staff_edits = get_user_staff_edits(user["id"])
+        if not requests and not flagged_submissions and not staff_edits:
+            st.info("You have no requests or saved edits yet.")
         for request in requests:
             with st.container(border=True):
                 st.subheader(f"Request {request['id']} — {request['status'].title()}")
@@ -891,6 +895,22 @@ if __name__ == "__main__":
                     )
                     if flagged["manager_note"]:
                         st.caption(f"Manager note: {flagged['manager_note']}")
+        if staff_edits:
+            st.subheader("My private saved edits")
+            for staff_edit in staff_edits:
+                with st.expander(
+                    f"Private edit {staff_edit['id']} — {staff_edit['created_at']}"
+                ):
+                    st.code(staff_edit["commands"])
+                    saved_image = image_file(staff_edit["image_path"])
+                    st.image(str(saved_image), alt="Your private saved edit", width="stretch")
+                    st.download_button(
+                        "Download private edit",
+                        saved_image.read_bytes(),
+                        f"private_menu_edit_{staff_edit['id']}.png",
+                        "image/png",
+                        key=f"private_edit_download_{staff_edit['id']}",
+                    )
 
     elif page == "Review Requests":
         st.header("Manager Review")
@@ -948,6 +968,11 @@ if __name__ == "__main__":
             with st.container(border=True):
                 st.subheader(f"Request {request['id']} from {request['requester']}")
                 st.caption(f"Submitted {request['created_at']}")
+                if request["quota_request"]:
+                    st.info(
+                        "This is the staff member's 4th edit request. Approving it "
+                        "updates Current Menu and resets their three private saves."
+                    )
                 st.text("Staff commands")
                 st.code(request["commands"])
                 st.text("Interpreted rules")
@@ -1023,7 +1048,18 @@ if __name__ == "__main__":
                     st.rerun()
 
     elif page == "Submit Request":
-        st.header("Submit a Menu Change Request")
+        st.header("Edit Menu")
+        quota_status = get_staff_edit_status(user["id"])
+        if quota_status["pending_request_id"]:
+            st.warning(
+                f"Your 3 private saves are used. Request "
+                f"{quota_status['pending_request_id']} is waiting for manager approval."
+            )
+        else:
+            st.info(
+                f"Free private saves left: {quota_status['free_saves_remaining']} of 3. "
+                "Private saves do not change the Current Menu."
+            )
         current = get_current_menu()
         if current:
             if "staff_source_mode" not in st.session_state:
@@ -1354,35 +1390,74 @@ if __name__ == "__main__":
                                 f"Could not parse `{command}`. Use `old text = new text` "
                                 "or `item name : old price = new price`."
                             )
-                    st.download_button(
-                        "Download edited PNG",
-                        result["image"],
-                        "menu_new.png",
-                        "image/png",
-                        key="staff_download",
-                    )
                     if result.get("request_id"):
                         st.success(f"Submitted as request {result['request_id']}.")
-                    elif st.button(
-                        "Submit for manager approval",
-                        key="staff_submit",
-                        disabled=bool(result["missed"]) or not preview["rules"],
-                    ):
-                        request_id = create_request(
-                            user["id"],
-                            preview["base_version_id"],
-                            source_png,
+                    elif result.get("private_edit_id"):
+                        st.success(
+                            "Saved privately. The Current Menu was not changed."
+                        )
+                        st.download_button(
+                            "Download saved private edit",
                             result["image"],
-                            commands_text,
-                            "\n".join(preview["rules"]),
+                            f"private_menu_edit_{result['private_edit_id']}.png",
+                            "image/png",
+                            key=f"staff_saved_download_{result['private_edit_id']}",
                         )
-                        result["request_id"] = request_id
-                        st.session_state["staff_result"] = result
-                        st.session_state["workflow_flash"] = (
-                            "success",
-                            f"Request {request_id} submitted for manager approval.",
+                    elif quota_status["free_saves_remaining"] > 0:
+                        if st.button(
+                            "Save private edit",
+                            key="staff_save_private",
+                            disabled=bool(result["missed"]) or not preview["rules"],
+                        ):
+                            try:
+                                saved_edit = save_staff_edit(
+                                    user["id"],
+                                    preview["base_version_id"],
+                                    result["image"],
+                                    commands_text,
+                                )
+                            except ValueError as exc:
+                                st.error(str(exc))
+                            else:
+                                result["private_edit_id"] = saved_edit["id"]
+                                st.session_state["staff_result"] = result
+                                st.session_state["workflow_flash"] = (
+                                    "success",
+                                    "Private edit saved. Current Menu is unchanged; "
+                                    f"{3 - saved_edit['free_saves_used']} free saves remain.",
+                                )
+                                st.rerun()
+                    elif quota_status["pending_request_id"]:
+                        st.info(
+                            "No more private saves are available while this manager "
+                            "request is pending."
                         )
-                        st.rerun()
+                    else:
+                        st.warning(
+                            "Your three private saves are used. This edit must be "
+                            "approved by a manager before it changes the Current Menu."
+                        )
+                        if st.button(
+                            "Submit 4th edit for manager approval",
+                            key="staff_submit",
+                            disabled=bool(result["missed"]) or not preview["rules"],
+                        ):
+                            request_id = create_request(
+                                user["id"],
+                                preview["base_version_id"],
+                                source_png,
+                                result["image"],
+                                commands_text,
+                                "\n".join(preview["rules"]),
+                                quota_request=True,
+                            )
+                            result["request_id"] = request_id
+                            st.session_state["staff_result"] = result
+                            st.session_state["workflow_flash"] = (
+                                "success",
+                                f"Request {request_id} submitted for manager approval.",
+                            )
+                            st.rerun()
         else:
             st.info("Choose the Current Menu or upload an image to begin.")
 

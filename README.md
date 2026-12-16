@@ -66,3 +66,11 @@ commands, but flagged image files are not retained or displayed. If screening
 cannot run, edits fail closed instead of bypassing the check. The local word
 filter is limited and can have false positives or miss obfuscated/unknown
 terms; safety screening does not replace manager review.
+
+### Staff edit allowance
+
+Each staff account may save three private edited images per cycle. These saves
+are available only to that staff account and do not change the Current Menu.
+The next edit must be submitted to a manager; approving it updates the Current
+Menu and resets that staff member's allowance to three private saves. Rejected
+or stale requests do not reset the allowance.
