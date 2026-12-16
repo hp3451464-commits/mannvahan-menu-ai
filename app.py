@@ -711,9 +711,11 @@ def edit(img, commands, font_source=None, lines=None, font_configs=None):
 
 if __name__ == "__main__":
     import streamlit as st
+    from streamlit.errors import StreamlitSecretNotFoundError
     from menu_workflow import (
         authenticate,
         change_password,
+        create_initial_users,
         create_request,
         get_current_menu,
         get_pending_requests,
@@ -732,8 +734,30 @@ if __name__ == "__main__":
     st.title("Menu Card Editor")
 
     if user_count() == 0:
-        st.info("No accounts exist yet. Run `py -3 setup_users.py` in the workspace to create staff and manager accounts.")
-        st.stop()
+        try:
+            initial_users = st.secrets["initial_users"]
+        except (KeyError, StreamlitSecretNotFoundError):
+            initial_users = None
+
+        if initial_users is not None:
+            try:
+                create_initial_users(
+                    initial_users.get("manager_username"),
+                    initial_users.get("manager_password"),
+                    initial_users.get("staff_username"),
+                    initial_users.get("staff_password"),
+                )
+            except ValueError as exc:
+                st.error(f"Initial account setup failed: {exc}")
+                st.stop()
+
+        if user_count() == 0:
+            st.info(
+                "No accounts exist yet. In Community Cloud, add the "
+                "`initial_users` settings in this app's Secrets. Locally, run "
+                "`py -3 setup_users.py`."
+            )
+            st.stop()
 
     if "auth_user" not in st.session_state:
         with st.form("login_form"):

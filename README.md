@@ -25,8 +25,23 @@ in `requirements.txt` and `packages.txt`.
 **Important:** this app currently stores accounts, approval history, and menu
 images in local SQLite/files under `data/`. Streamlit Community Cloud's local
 filesystem is not durable, so a restart or rebuild can erase that data. The
-interactive account setup script also requires a terminal and cannot be run
-from the Cloud dashboard. Use this deployment only as a demo until persistent
-database and image storage, plus secure initial account provisioning, are
-configured. Do not commit `data/`, passwords, or Streamlit secrets to this
-public repository.
+database and image storage are suitable for demos only, not production sales.
+
+### First-time Community Cloud accounts
+
+In the app's **Manage app → Settings → Secrets** section, add your own
+usernames and strong passwords (at least 12 characters):
+
+```toml
+[initial_users]
+manager_username = "manager"
+manager_password = "replace-with-a-private-manager-password"
+staff_username = "staff"
+staff_password = "replace-with-a-private-staff-password"
+```
+
+The app creates these accounts only when its database has no users. Secrets
+are not in this repository. If the Cloud database is reset, the accounts are
+recreated from these values, so password changes made in the app will not
+survive that reset. Do not reuse passwords from other services. For sales,
+move accounts, approvals, and images to persistent database and file storage.

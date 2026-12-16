@@ -117,6 +117,69 @@ def create_user(username, password, role):
         return cursor.lastrowid
 
 
+def create_initial_users(
+    manager_username,
+    manager_password,
+    staff_username,
+    staff_password,
+):
+    accounts = (
+        (manager_username, manager_password, "manager"),
+        (staff_username, staff_password, "staff"),
+    )
+    normalized_usernames = []
+    password_hashes = []
+    for username, password, role in accounts:
+        if not isinstance(username, str) or not username.strip():
+            raise ValueError(f"The initial {role} username cannot be empty.")
+        if not isinstance(password, str):
+            raise ValueError(f"The initial {role} password is required.")
+        normalized_usernames.append(username.strip())
+        password_hashes.append(_new_password_hash(password))
+
+    if normalized_usernames[0].casefold() == normalized_usernames[1].casefold():
+        raise ValueError("The initial staff and manager usernames must be different.")
+
+    init_db()
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with closing(_connect()) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        existing_users = connection.execute(
+            "SELECT COUNT(*) AS count FROM users"
+        ).fetchone()["count"]
+        if existing_users:
+            connection.rollback()
+            return False
+
+        try:
+            for (username, _password, role), (salt, password_hash, iterations) in zip(
+                accounts,
+                password_hashes,
+            ):
+                connection.execute(
+                    """
+                    INSERT INTO users(
+                        username, password_salt, password_hash,
+                        password_iterations, role, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        username.strip(),
+                        salt,
+                        password_hash,
+                        iterations,
+                        role,
+                        now,
+                    ),
+                )
+            connection.commit()
+        except sqlite3.IntegrityError as exc:
+            connection.rollback()
+            raise ValueError("Could not create the initial accounts.") from exc
+    return True
+
+
 def _new_password_hash(password):
     if len(password) < 12:
         raise ValueError("Passwords must be at least 12 characters.")
