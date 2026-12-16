@@ -120,6 +120,29 @@ class StaffQuotaTests(unittest.TestCase):
         self.assertEqual(status["free_saves_remaining"], 0)
         self.assertIsNone(status["pending_request_id"])
 
+    def test_local_mode_manager_approval_preserves_remaining_private_saves(self):
+        workflow.save_staff_edit(self.staff_id, None, b"private", "first edit")
+        request_id = workflow.create_request(
+            self.staff_id,
+            None,
+            b"source",
+            b"proposed menu",
+            "local-only edit",
+            "old = new",
+        )
+        status = workflow.get_staff_edit_status(self.staff_id)
+        self.assertEqual(status["pending_request_id"], request_id)
+        with self.assertRaises(ValueError):
+            workflow.save_staff_edit(self.staff_id, None, b"extra", "another edit")
+
+        self.assertEqual(
+            workflow.review_request(request_id, self.manager_id, "approve"),
+            "approved",
+        )
+        status = workflow.get_staff_edit_status(self.staff_id)
+        self.assertEqual(status["free_saves_used"], 1)
+        self.assertEqual(status["free_saves_remaining"], 2)
+
     def test_init_db_adds_quota_column_to_existing_requests_table(self):
         with closing(workflow._connect()) as connection:
             connection.execute("DROP TABLE requests")

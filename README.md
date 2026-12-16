@@ -63,14 +63,18 @@ Keep the key private and never commit it. The API may incur charges, and the
 source image is sent to Anthropic for screening. If a submission is flagged,
 the edit is blocked and staff is warned. A manager can review the alert and
 commands, but flagged image files are not retained or displayed. If screening
-cannot run, edits fail closed instead of bypassing the check. The local word
-filter is limited and can have false positives or miss obfuscated/unknown
-terms; safety screening does not replace manager review.
+fails after a key has been configured, edits are blocked instead of bypassing
+the check. If no key is configured, the app uses free local OCR/text screening
+and sends every edit to the manager; image content is not automatically
+screened in this mode. The local word filter is limited and can have false
+positives or miss obfuscated/unknown terms; safety screening does not replace
+manager review.
 
 ### Staff edit allowance
 
-Each staff account may save three private edited images per cycle. These saves
-are available only to that staff account and do not change the Current Menu.
-The next edit must be submitted to a manager; approving it updates the Current
-Menu and resets that staff member's allowance to three private saves. Rejected
-or stale requests do not reset the allowance.
+When Claude image screening is configured, each staff account may save three
+private edited images per cycle. These saves are available only to that staff
+account and do not change the Current Menu. The next edit must be submitted to
+a manager; approving it updates the Current Menu and resets that staff member's
+allowance to three private saves. Rejected or stale requests do not reset the
+allowance. Without Claude configured, every edit requires manager approval.

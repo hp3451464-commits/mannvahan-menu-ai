@@ -799,6 +799,7 @@ if __name__ == "__main__":
             "staff_source_mode",
             "staff_blocked_submission",
             "staff_safety_approved_signature",
+            "staff_safety_approved_mode",
             "image_safety_cache",
         ):
             st.session_state.pop(key, None)
@@ -1050,9 +1051,31 @@ if __name__ == "__main__":
     elif page == "Submit Request":
         st.header("Edit Menu")
         quota_status = get_staff_edit_status(user["id"])
-        if quota_status["pending_request_id"]:
+        api_key = ""
+        claude_model = DEFAULT_CLAUDE_MODEL
+        try:
+            anthropic_settings = st.secrets["anthropic"]
+            api_key = str(anthropic_settings.get("api_key", "")).strip()
+            claude_model = str(
+                anthropic_settings.get("model", DEFAULT_CLAUDE_MODEL)
+            ).strip()
+        except (KeyError, StreamlitSecretNotFoundError):
+            pass
+        claude_screening_enabled = bool(api_key)
+
+        if not claude_screening_enabled:
             st.warning(
-                f"Your 3 private saves are used. Request "
+                "Free local mode: OCR and text screening work, but images are not "
+                "automatically screened. Every edit must be approved by a manager."
+            )
+            if quota_status["pending_request_id"]:
+                st.info(
+                    f"Manager request {quota_status['pending_request_id']} is pending. "
+                    "Wait for the manager's decision before submitting another edit."
+                )
+        elif quota_status["pending_request_id"]:
+            st.warning(
+                f"Request "
                 f"{quota_status['pending_request_id']} is waiting for manager approval."
             )
         else:
@@ -1126,10 +1149,15 @@ if __name__ == "__main__":
             ).hexdigest()
             st.caption(f"Editing from: {source_label}")
 
-            if st.session_state.get("staff_safety_approved_signature") != signature:
+            screening_mode = "claude" if claude_screening_enabled else "local"
+            if (
+                st.session_state.get("staff_safety_approved_signature") != signature
+                or st.session_state.get("staff_safety_approved_mode") != screening_mode
+            ):
                 st.session_state.pop("staff_preview", None)
                 st.session_state.pop("staff_result", None)
                 st.session_state.pop("staff_safety_approved_signature", None)
+                st.session_state.pop("staff_safety_approved_mode", None)
 
             preview = st.session_state.get("staff_preview")
             if preview and preview["signature"] != signature:
@@ -1146,38 +1174,31 @@ if __name__ == "__main__":
                 )
                 screening_complete = False
                 if flag_reason is None:
-                    image_fingerprint = hashlib.sha256(source_png).hexdigest()
-                    try:
-                        anthropic_settings = st.secrets["anthropic"]
-                        api_key = str(anthropic_settings["api_key"]).strip()
-                        model = str(
-                            anthropic_settings.get("model", DEFAULT_CLAUDE_MODEL)
-                        ).strip()
-                        cache_key = f"{model}:{image_fingerprint}"
-                        image_cache = st.session_state.setdefault(
-                            "image_safety_cache", {}
-                        )
-                        if cache_key not in image_cache:
-                            image_cache[cache_key] = check_image_with_claude(
-                                source_png,
-                                api_key,
-                                model,
-                            )
-                        flag_reason = image_cache[cache_key]
+                    if not claude_screening_enabled:
                         screening_complete = True
-                    except (KeyError, StreamlitSecretNotFoundError):
-                        st.error(
-                            "Image safety screening is not configured. Add "
-                            "`[anthropic].api_key` to this app's Streamlit Secrets. "
-                            "Edits are blocked until screening is available."
-                        )
-                    except ImageModerationError as exc:
-                        st.error(str(exc))
+                    else:
+                        image_fingerprint = hashlib.sha256(source_png).hexdigest()
+                        try:
+                            cache_key = f"{claude_model}:{image_fingerprint}"
+                            image_cache = st.session_state.setdefault(
+                                "image_safety_cache", {}
+                            )
+                            if cache_key not in image_cache:
+                                image_cache[cache_key] = check_image_with_claude(
+                                    source_png,
+                                    api_key,
+                                    claude_model,
+                                )
+                            flag_reason = image_cache[cache_key]
+                            screening_complete = True
+                        except ImageModerationError as exc:
+                            st.error(str(exc))
 
                 if flag_reason:
                     st.session_state.pop("staff_preview", None)
                     st.session_state.pop("staff_result", None)
                     st.session_state.pop("staff_safety_approved_signature", None)
+                    st.session_state.pop("staff_safety_approved_mode", None)
                     blocked = st.session_state.get("staff_blocked_submission")
                     if not blocked or blocked["signature"] != signature:
                         flag_id = create_flagged_submission(
@@ -1194,6 +1215,9 @@ if __name__ == "__main__":
                         }
                 elif screening_complete:
                     st.session_state["staff_safety_approved_signature"] = signature
+                    st.session_state["staff_safety_approved_mode"] = (
+                        "claude" if claude_screening_enabled else "local"
+                    )
                     commands = _split_commands(commands_text)
                     rules, unclear = _interpret_commands(commands, lines)
                     font_options = _font_options_for_rules(
@@ -1217,6 +1241,7 @@ if __name__ == "__main__":
                     st.session_state.pop("staff_preview", None)
                     st.session_state.pop("staff_result", None)
                     st.session_state.pop("staff_safety_approved_signature", None)
+                    st.session_state.pop("staff_safety_approved_mode", None)
 
             blocked = st.session_state.get("staff_blocked_submission")
             if blocked and blocked["signature"] == signature:
@@ -1228,10 +1253,16 @@ if __name__ == "__main__":
                     f"Flagged alert {blocked['id']} was recorded for manager review. "
                     "The flagged image itself was not stored."
                 )
-            st.caption(
-                "Safety screening checks text locally and sends the source image to "
-                "Anthropic Claude. Manager approval is still required for normal requests."
-            )
+            if claude_screening_enabled:
+                st.caption(
+                    "Safety screening checks text locally and sends the source image to "
+                    "Anthropic Claude. Manager approval is still required for the fourth edit."
+                )
+            else:
+                st.caption(
+                    "Tesseract OCR and local text screening are free. Image safety "
+                    "screening is off, so every edit goes to the manager."
+                )
 
             preview = st.session_state.get("staff_preview")
             if preview and preview["signature"] == signature:
@@ -1403,6 +1434,37 @@ if __name__ == "__main__":
                             "image/png",
                             key=f"staff_saved_download_{result['private_edit_id']}",
                         )
+                    elif quota_status["pending_request_id"]:
+                        st.info(
+                            "A manager request is pending. Wait for the manager's "
+                            "decision before submitting another edit."
+                        )
+                    elif not claude_screening_enabled:
+                        st.warning(
+                            "Local-only safety mode requires manager approval for every edit."
+                        )
+                        if st.button(
+                            "Submit for manager approval",
+                            key="staff_submit_local_mode",
+                            disabled=bool(result["missed"]) or not preview["rules"],
+                        ):
+                            quota_request = quota_status["free_saves_remaining"] == 0
+                            request_id = create_request(
+                                user["id"],
+                                preview["base_version_id"],
+                                source_png,
+                                result["image"],
+                                commands_text,
+                                "\n".join(preview["rules"]),
+                                quota_request=quota_request,
+                            )
+                            result["request_id"] = request_id
+                            st.session_state["staff_result"] = result
+                            st.session_state["workflow_flash"] = (
+                                "success",
+                                f"Request {request_id} submitted for manager approval.",
+                            )
+                            st.rerun()
                     elif quota_status["free_saves_remaining"] > 0:
                         if st.button(
                             "Save private edit",
@@ -1427,11 +1489,6 @@ if __name__ == "__main__":
                                     f"{3 - saved_edit['free_saves_used']} free saves remain.",
                                 )
                                 st.rerun()
-                    elif quota_status["pending_request_id"]:
-                        st.info(
-                            "No more private saves are available while this manager "
-                            "request is pending."
-                        )
                     else:
                         st.warning(
                             "Your three private saves are used. This edit must be "

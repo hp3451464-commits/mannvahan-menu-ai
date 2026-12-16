@@ -512,7 +512,7 @@ def get_staff_edit_status(staff_id):
         pending = connection.execute(
             """
             SELECT id FROM requests
-            WHERE requester_id = ? AND quota_request = 1 AND status = 'pending'
+            WHERE requester_id = ? AND status = 'pending'
             ORDER BY id DESC LIMIT 1
             """,
             (staff_id,),
@@ -560,7 +560,7 @@ def save_staff_edit(staff_id, base_version_id, image_bytes, commands):
         pending = connection.execute(
             """
             SELECT id FROM requests
-            WHERE requester_id = ? AND quota_request = 1 AND status = 'pending'
+            WHERE requester_id = ? AND status = 'pending'
             LIMIT 1
             """,
             (staff_id,),
@@ -675,7 +675,7 @@ def create_request(
                 pending = connection.execute(
                     """
                     SELECT id FROM requests
-                    WHERE requester_id = ? AND quota_request = 1 AND status = 'pending'
+                    WHERE requester_id = ? AND status = 'pending'
                     LIMIT 1
                     """,
                     (requester_id,),
