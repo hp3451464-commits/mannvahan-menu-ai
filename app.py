@@ -9,6 +9,13 @@ import numpy as np
 import pytesseract
 from PIL import Image, ImageDraw, ImageFont
 
+from content_safety import (
+    DEFAULT_CLAUDE_MODEL,
+    ImageModerationError,
+    check_image_with_claude,
+    find_disallowed_text,
+)
+
 
 def clean(text):
     return re.sub(r"[^\w]", "", text).casefold()
@@ -715,11 +722,15 @@ if __name__ == "__main__":
     from menu_workflow import (
         authenticate,
         change_password,
+        close_flagged_submission,
         create_initial_users,
+        create_flagged_submission,
         create_request,
         get_current_menu,
+        get_flagged_submissions,
         get_pending_requests,
         get_users,
+        get_user_flagged_submissions,
         get_user_requests,
         get_version_history,
         image_file,
@@ -783,6 +794,9 @@ if __name__ == "__main__":
             "staff_result",
             "staff_commands",
             "staff_source_mode",
+            "staff_blocked_submission",
+            "staff_safety_approved_signature",
+            "image_safety_cache",
         ):
             st.session_state.pop(key, None)
         st.rerun()
@@ -838,7 +852,8 @@ if __name__ == "__main__":
     elif page == "My Requests":
         st.header("My Requests")
         requests = get_user_requests(user["id"])
-        if not requests:
+        flagged_submissions = get_user_flagged_submissions(user["id"])
+        if not requests and not flagged_submissions:
             st.info("You have not submitted any requests.")
         for request in requests:
             with st.container(border=True):
@@ -861,12 +876,74 @@ if __name__ == "__main__":
                         st.session_state["staff_source_mode"] = "Current Menu"
                         st.session_state["open_submit_request"] = True
                         st.rerun()
+        if flagged_submissions:
+            st.subheader("Blocked submissions")
+            for flagged in flagged_submissions:
+                with st.container(border=True):
+                    state = "Reviewed by manager" if flagged["closed_at"] else "Blocked"
+                    st.subheader(f"Submission {flagged['id']} — {state}")
+                    st.caption(f"Submitted {flagged['created_at']}")
+                    st.error(flagged["reason"])
+                    st.code(flagged["commands"])
+                    st.caption(
+                        "The flagged source image was not retained. Its SHA-256 "
+                        f"fingerprint starts with `{flagged['image_sha256'][:12]}`."
+                    )
+                    if flagged["manager_note"]:
+                        st.caption(f"Manager note: {flagged['manager_note']}")
 
     elif page == "Review Requests":
-        st.header("Pending Requests")
+        st.header("Manager Review")
+        flagged_submissions = get_flagged_submissions()
         requests = get_pending_requests()
-        if not requests:
+        if not requests and not flagged_submissions:
             st.info("There are no pending requests.")
+        if flagged_submissions:
+            st.subheader("Blocked submissions — manager attention")
+            st.caption(
+                "Flagged submissions cannot be approved. The source image is not "
+                "stored or displayed; review the reported commands and reason."
+            )
+            for flagged in flagged_submissions:
+                with st.container(border=True):
+                    st.subheader(
+                        f"Blocked submission {flagged['id']} from {flagged['requester']}"
+                    )
+                    st.caption(f"Submitted {flagged['created_at']}")
+                    st.error(flagged["reason"])
+                    st.text("Staff commands")
+                    st.code(flagged["commands"])
+                    st.caption(
+                        "Source image SHA-256 fingerprint: "
+                        f"`{flagged['image_sha256'][:16]}`"
+                    )
+                    manager_note = st.text_input(
+                        "Optional manager note",
+                        key=f"flag_note_{flagged['id']}",
+                    )
+                    if st.button(
+                        "Close flagged alert",
+                        key=f"close_flag_{flagged['id']}",
+                    ):
+                        closed = close_flagged_submission(
+                            flagged["id"],
+                            user["id"],
+                            manager_note,
+                        )
+                        if closed:
+                            st.session_state["workflow_flash"] = (
+                                "info",
+                                f"Flagged submission {flagged['id']} was reviewed and closed. "
+                                "It was not approved or added to the menu.",
+                            )
+                        else:
+                            st.session_state["workflow_flash"] = (
+                                "warning",
+                                f"Flagged submission {flagged['id']} is already closed.",
+                            )
+                        st.rerun()
+        if requests:
+            st.subheader("Pending menu change requests")
         for request in requests:
             with st.container(border=True):
                 st.subheader(f"Request {request['id']} from {request['requester']}")
@@ -1013,32 +1090,112 @@ if __name__ == "__main__":
             ).hexdigest()
             st.caption(f"Editing from: {source_label}")
 
+            if st.session_state.get("staff_safety_approved_signature") != signature:
+                st.session_state.pop("staff_preview", None)
+                st.session_state.pop("staff_result", None)
+                st.session_state.pop("staff_safety_approved_signature", None)
+
             preview = st.session_state.get("staff_preview")
             if preview and preview["signature"] != signature:
                 st.session_state.pop("staff_preview", None)
                 st.session_state.pop("staff_result", None)
+            blocked = st.session_state.get("staff_blocked_submission")
+            if blocked and blocked["signature"] != signature:
+                st.session_state.pop("staff_blocked_submission", None)
 
             if st.button("Interpret commands", key="staff_interpret"):
                 lines = read_lines(original)
-                commands = _split_commands(commands_text)
-                rules, unclear = _interpret_commands(commands, lines)
-                font_options = _font_options_for_rules(
-                    original,
-                    rules,
-                    lines,
-                    uploaded_font,
-                    font_name,
+                flag_reason = find_disallowed_text(
+                    commands_text + "\n" + detected_text(lines)
                 )
-                st.session_state["staff_preview"] = {
-                    "signature": signature,
-                    "base_version_id": base_version_id,
-                    "commands": commands,
-                    "lines": lines,
-                    "rules": rules,
-                    "unclear": unclear,
-                    "font_options": font_options,
-                }
-                st.session_state.pop("staff_result", None)
+                screening_complete = False
+                if flag_reason is None:
+                    image_fingerprint = hashlib.sha256(source_png).hexdigest()
+                    try:
+                        anthropic_settings = st.secrets["anthropic"]
+                        api_key = str(anthropic_settings["api_key"]).strip()
+                        model = str(
+                            anthropic_settings.get("model", DEFAULT_CLAUDE_MODEL)
+                        ).strip()
+                        cache_key = f"{model}:{image_fingerprint}"
+                        image_cache = st.session_state.setdefault(
+                            "image_safety_cache", {}
+                        )
+                        if cache_key not in image_cache:
+                            image_cache[cache_key] = check_image_with_claude(
+                                source_png,
+                                api_key,
+                                model,
+                            )
+                        flag_reason = image_cache[cache_key]
+                        screening_complete = True
+                    except (KeyError, StreamlitSecretNotFoundError):
+                        st.error(
+                            "Image safety screening is not configured. Add "
+                            "`[anthropic].api_key` to this app's Streamlit Secrets. "
+                            "Edits are blocked until screening is available."
+                        )
+                    except ImageModerationError as exc:
+                        st.error(str(exc))
+
+                if flag_reason:
+                    st.session_state.pop("staff_preview", None)
+                    st.session_state.pop("staff_result", None)
+                    st.session_state.pop("staff_safety_approved_signature", None)
+                    blocked = st.session_state.get("staff_blocked_submission")
+                    if not blocked or blocked["signature"] != signature:
+                        flag_id = create_flagged_submission(
+                            user["id"],
+                            base_version_id,
+                            hashlib.sha256(source_png).hexdigest(),
+                            commands_text,
+                            flag_reason,
+                        )
+                        st.session_state["staff_blocked_submission"] = {
+                            "signature": signature,
+                            "id": flag_id,
+                            "reason": flag_reason,
+                        }
+                elif screening_complete:
+                    st.session_state["staff_safety_approved_signature"] = signature
+                    commands = _split_commands(commands_text)
+                    rules, unclear = _interpret_commands(commands, lines)
+                    font_options = _font_options_for_rules(
+                        original,
+                        rules,
+                        lines,
+                        uploaded_font,
+                        font_name,
+                    )
+                    st.session_state["staff_preview"] = {
+                        "signature": signature,
+                        "base_version_id": base_version_id,
+                        "commands": commands,
+                        "lines": lines,
+                        "rules": rules,
+                        "unclear": unclear,
+                        "font_options": font_options,
+                    }
+                    st.session_state.pop("staff_result", None)
+                else:
+                    st.session_state.pop("staff_preview", None)
+                    st.session_state.pop("staff_result", None)
+                    st.session_state.pop("staff_safety_approved_signature", None)
+
+            blocked = st.session_state.get("staff_blocked_submission")
+            if blocked and blocked["signature"] == signature:
+                st.error(
+                    "This edit was blocked by the safety check. No preview or menu "
+                    "request was created."
+                )
+                st.warning(
+                    f"Flagged alert {blocked['id']} was recorded for manager review. "
+                    "The flagged image itself was not stored."
+                )
+            st.caption(
+                "Safety screening checks text locally and sends the source image to "
+                "Anthropic Claude. Manager approval is still required for normal requests."
+            )
 
             preview = st.session_state.get("staff_preview")
             if preview and preview["signature"] == signature:

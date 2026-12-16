@@ -3,3 +3,4 @@ numpy>=1.26,<3
 opencv-python-headless>=4.10
 Pillow>=10
 pytesseract>=0.3.10
+anthropic>=0.49

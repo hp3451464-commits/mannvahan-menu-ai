@@ -45,3 +45,24 @@ are not in this repository. If the Cloud database is reset, the accounts are
 recreated from these values, so password changes made in the app will not
 survive that reset. Do not reuse passwords from other services. For sales,
 move accounts, approvals, and images to persistent database and file storage.
+
+### Staff content safety screening
+
+Normal edits still require manager approval. Before a staff edit can be
+interpreted, a local word filter checks the commands and detected OCR text.
+The source image is sent to Anthropic's Claude API for a nudity/sexual-content
+screen. Add the API key in Streamlit **Manage app → Settings → Secrets**:
+
+```toml
+[anthropic]
+api_key = "your-private-anthropic-api-key"
+model = "claude-haiku-5-5"
+```
+
+Keep the key private and never commit it. The API may incur charges, and the
+source image is sent to Anthropic for screening. If a submission is flagged,
+the edit is blocked and staff is warned. A manager can review the alert and
+commands, but flagged image files are not retained or displayed. If screening
+cannot run, edits fail closed instead of bypassing the check. The local word
+filter is limited and can have false positives or miss obfuscated/unknown
+terms; safety screening does not replace manager review.

@@ -69,6 +69,19 @@ def init_db():
                 updated_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS flagged_submissions (
+                id INTEGER PRIMARY KEY,
+                requester_id INTEGER NOT NULL REFERENCES users(id),
+                base_version_id INTEGER,
+                image_sha256 TEXT NOT NULL,
+                commands TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                closed_by INTEGER REFERENCES users(id),
+                manager_note TEXT,
+                closed_at TEXT
+            );
+
             CREATE INDEX IF NOT EXISTS idx_requests_status_created
             ON requests(status, created_at);
             CREATE INDEX IF NOT EXISTS idx_requests_owner_created
@@ -395,6 +408,81 @@ def get_pending_requests():
             """
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def create_flagged_submission(
+    requester_id,
+    base_version_id,
+    image_sha256,
+    commands,
+    reason,
+):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with closing(_connect()) as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO flagged_submissions(
+                requester_id, base_version_id, image_sha256, commands, reason,
+                created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (requester_id, base_version_id, image_sha256, commands, reason, now),
+        )
+        connection.commit()
+        return cursor.lastrowid
+
+
+def get_flagged_submissions():
+    with closing(_connect()) as connection:
+        rows = connection.execute(
+            """
+            SELECT f.id, f.base_version_id, f.image_sha256, f.commands, f.reason,
+                   f.created_at, u.username AS requester
+            FROM flagged_submissions f
+            JOIN users u ON u.id = f.requester_id
+            WHERE f.closed_at IS NULL
+            ORDER BY f.created_at, f.id
+            """
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_user_flagged_submissions(user_id):
+    with closing(_connect()) as connection:
+        rows = connection.execute(
+            """
+            SELECT id, base_version_id, image_sha256, commands, reason,
+                   created_at, manager_note, closed_at
+            FROM flagged_submissions
+            WHERE requester_id = ?
+            ORDER BY id DESC
+            """,
+            (user_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+def close_flagged_submission(flag_id, manager_id, manager_note=""):
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with closing(_connect()) as connection:
+        manager = connection.execute(
+            "SELECT role FROM users WHERE id = ?",
+            (manager_id,),
+        ).fetchone()
+        if manager is None or manager["role"] != "manager":
+            raise PermissionError("Only a manager can close a flagged submission.")
+
+        cursor = connection.execute(
+            """
+            UPDATE flagged_submissions
+            SET closed_by = ?, manager_note = ?, closed_at = ?
+            WHERE id = ? AND closed_at IS NULL
+            """,
+            (manager_id, manager_note.strip() or None, now, flag_id),
+        )
+        connection.commit()
+        return cursor.rowcount == 1
 
 
 def create_request(
